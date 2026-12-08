@@ -23,6 +23,15 @@ const PREDICT_EVERY_MS = 500;
 let LABELS = [];
 let SEQ_LEN = 30;
 let SAMPLE_FPS = 15;
+let PEN_EXTEND = 0.5;          // pen tip = thumb/index pinch pushed this far along the index finger
+let PEN_MIN_CONFIDENCE = 0.6;  // PENCIL confidence needed before the pen tip is tracked
+
+// Pen-tip tracking (PENCIL gesture)
+const PEN_SMOOTH = 0.5;        // 0..1, higher = smoother but laggier pen tip
+const PEN_TRAIL_MAX = 300;     // points kept in the drawn trail
+let penActive = false;         // true while the latest prediction is a confident PENCIL
+let penTip = null;             // smoothed {x, y, z} in tracking-frame coordinates (0-1)
+let penTrail = [];             // [{x, y} | null]; null breaks the line between strokes
 
 const video = document.createElement("video");
 video.playsInline = true;
@@ -91,13 +100,16 @@ function onResults(results) {
   ctx.drawImage(capture, 0, 0, DISPLAY, DISPLAY);
 
   const lm = results.multiHandLandmarks && results.multiHandLandmarks[0];
+  drawTrail();
+
   if (!lm) {
-    if (performance.now() - lastSeen > 500) { buffer = []; }
+    if (performance.now() - lastSeen > 500) { buffer = []; liftPen(); }
     el("confidence").textContent = "Show your right hand to the camera.";
     return;
   }
   lastSeen = performance.now();
   drawHand(lm);
+  trackPen(lm);
   showCoords(lm);
 
   // Sample at a fixed rate so sequences match the training data regardless of webcam fps
@@ -134,9 +146,59 @@ function drawHand(lm) {
 }
 
 function showCoords(lm) {
-  el("coordRows").innerHTML = Object.entries(TRACKED).map(([name, i]) =>
+  const pen = penActive && penTip
+    ? `<tr class="pen"><td>Pen tip</td><td>${penTip.x.toFixed(3)}</td><td>${penTip.y.toFixed(3)}</td><td>${penTip.z.toFixed(3)}</td></tr>`
+    : `<tr class="pen"><td>Pen tip</td><td colspan="3">make the PENCIL grip</td></tr>`;
+  el("coordRows").innerHTML = pen + Object.entries(TRACKED).map(([name, i]) =>
     `<tr><td>${name}</td><td>${lm[i].x.toFixed(3)}</td><td>${lm[i].y.toFixed(3)}</td><td>${lm[i].z.toFixed(3)}</td></tr>`
   ).join("");
+}
+
+/* ------------------------------------------------------------ pen-tip tracking (same formula as preprocess.pen_tip) */
+function penTipOf(lm) {
+  const t = lm[4], i = lm[8], pip = lm[6];          // thumb tip, index tip, index PIP
+  return {
+    x: (t.x + i.x) / 2 + PEN_EXTEND * (i.x - pip.x),
+    y: (t.y + i.y) / 2 + PEN_EXTEND * (i.y - pip.y),
+    z: (t.z + i.z) / 2 + PEN_EXTEND * (i.z - pip.z),
+  };
+}
+
+function trackPen(lm) {
+  if (!penActive) { liftPen(); return; }
+  const raw = penTipOf(lm);
+  penTip = penTip
+    ? { x: penTip.x * PEN_SMOOTH + raw.x * (1 - PEN_SMOOTH),
+        y: penTip.y * PEN_SMOOTH + raw.y * (1 - PEN_SMOOTH),
+        z: penTip.z * PEN_SMOOTH + raw.z * (1 - PEN_SMOOTH) }
+    : raw;
+  penTrail.push({ x: penTip.x, y: penTip.y });
+  if (penTrail.length > PEN_TRAIL_MAX) penTrail.shift();
+
+  ctx.fillStyle = "#ff4d6d";
+  ctx.beginPath();
+  ctx.arc(penTip.x * DISPLAY, penTip.y * DISPLAY, 7, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function liftPen() {
+  if (penTip && penTrail.length && penTrail[penTrail.length - 1] !== null) penTrail.push(null);
+  penTip = null;
+}
+
+function drawTrail() {
+  ctx.lineWidth = 3;
+  ctx.lineJoin = ctx.lineCap = "round";
+  ctx.strokeStyle = "#ff4d6d";
+  ctx.beginPath();
+  let pen = false;
+  for (const p of penTrail) {
+    if (!p) { pen = false; continue; }
+    if (pen) ctx.lineTo(p.x * DISPLAY, p.y * DISPLAY);
+    else ctx.moveTo(p.x * DISPLAY, p.y * DISPLAY);
+    pen = true;
+  }
+  ctx.stroke();
 }
 
 /* ------------------------------------------------------------ calls to the back end */
@@ -149,6 +211,7 @@ async function predict(frames) {
     if (!r.ok) { el("confidence").textContent = data.error; return; }
     el("result").textContent = data.label.replace("_", " ");
     el("confidence").textContent = `Confidence ${(data.confidence * 100).toFixed(0)}%`;
+    penActive = data.label === "PENCIL" && data.confidence >= PEN_MIN_CONFIDENCE;
     renderBars(data.probabilities);
   } catch (e) {
     el("confidence").textContent = "Cannot reach the back end. Is app.py running?";
@@ -206,6 +269,7 @@ el("startBtn").addEventListener("click", async () => {
   try {
     const cfg = await (await fetch(`${API}/api/config`)).json();
     LABELS = cfg.labels; SEQ_LEN = cfg.seq_len; SAMPLE_FPS = cfg.sample_fps;
+    PEN_EXTEND = cfg.pen_extend ?? PEN_EXTEND; PEN_MIN_CONFIDENCE = cfg.pen_min_confidence ?? PEN_MIN_CONFIDENCE;
     el("labelSelect").innerHTML = LABELS.map((l) => `<option>${l}</option>`).join("");
     await startCamera();
   } catch (e) {
@@ -219,3 +283,4 @@ el("startBtn").addEventListener("click", async () => {
 });
 
 el("recordBtn").addEventListener("click", startRecording);
+el("clearTrailBtn").addEventListener("click", () => { penTrail = []; });

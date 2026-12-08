@@ -27,7 +27,22 @@ gesture_app/
 | ASL_Y | open right hand | thumb and pinky extended, other three fingers curled |
 | ASL_F | open right hand | thumb and index tips touching, other three fingers extended |
 
-IDLE_OPEN is a sixth class I added so the model has an answer when no gesture is being made. Remove it from `GESTURES` in `config.py` if you only want five outputs.
+IDLE_OPEN is a sixth class so the model has an answer when no gesture is being made. It has far fewer recordings than the other classes (12 samples, one person), so training weights it up; record more IDLE_OPEN samples from everyone to make it reliable.
+
+## Pen-tip tracking (PENCIL)
+
+When the model predicts PENCIL with at least 60% confidence (`PEN_MIN_CONFIDENCE`), the hand is treated as holding a pen:
+
+- **Pen tip** = midpoint of the thumb tip (landmark 4) and index tip (8), pushed `PEN_EXTEND` (0.5) times the index PIP→tip vector (6→8) further, so it sits where a pen held in that grip would touch the page. Set `PEN_EXTEND = 0` to use the pinch point itself.
+- The browser smooths the point, draws it as a red dot with a red trail (the hand "writes"), and shows its x, y, z as the first row of the coordinate table. **Clear pen trail** wipes the drawing.
+- `/api/predict` also returns `pen_tip: [x, y, z]` (or `null`) in image coordinates (0–1).
+- `gesture_bridge.py` draws the same trail for the Nano 33 BLE setup (key `c` clears it).
+
+The formula lives in `preprocess.pen_tip` and is mirrored in `app.js` and `gesture_bridge.py`.
+
+## Model input features
+
+Each frame fed to the model has **69 values**: the 63 normalised landmark coordinates plus 6 distances (`FEATURE_PAIRS` in `config.py`): thumb–index pinch, index/middle/ring/pinky tip to wrist (finger curl), and thumb–pinky spread. They make the PENCIL vs ASL_F difference (pinch with curled vs extended fingers) explicit. `gesture_cam.ino` computes the same distances on the Nano.
 
 ## Camera control (64x64 and higher)
 
@@ -41,6 +56,8 @@ const CAMERA_FPS = 30;
 Set `CAMERA_RES` to 128, 256 or 480 for a larger frame. Webcams rarely output 64x64 natively, so the code crops the feed to a square and downsizes it to `CAMERA_RES` before tracking; the on-screen view shows that pixelated frame. At 64x64 the hand is only a few pixels wide, so expect jittery or lost tracking. If so, raise the value. Each CSV row stores `camera_res`; record and run at the same value.
 
 ## Dataset needed for training
+
+Training reads **every CSV in `data/`** (with or without a header row): `gesture_data.csv`, `datacombined.csv`, `ReeceData.csv`, `NoahData.csv`, `gesture_data_luke.csv`. A sample that appears in several files (same `sample_id`) is used only once, so combined copies do not leak between the train and test sets. New recordings are appended to `gesture_data.csv`.
 
 One **sample** is a sequence of **30 frames** (2 seconds at 15 fps) covering open hand → transition → end pose. Each frame holds the 21 hand landmarks, each with x, y, z (63 numbers). Each sample has one label.
 
@@ -74,8 +91,8 @@ c9d4,ASL_F,29,0.51,0.71,0.45,0.41,0.45,0.41,0.64,0.37
 
 How much to collect:
 - At least 150 samples per class (about 900 total), more for the look-alike pairs (PENCIL vs ASL_F, THUMBS_UP vs ASL_Y).
-- Several people, several distances, lighting conditions and backgrounds, and slightly different hand angles and speeds (the lecture's "same gesture is never performed the same way" problem).
 - Include IDLE_OPEN samples where the hand is open and moving around.
+- Several people, several distances, lighting conditions and backgrounds, and slightly different hand angles and speeds (the lecture's "same gesture is never performed the same way" problem).
 
 ## Run it
 
@@ -86,7 +103,7 @@ python app.py                 # open http://localhost:5000, click Start camera
 ```
 
 1. In the page, pick a gesture, press **Record sample**, and perform open hand → gesture after the countdown. Repeat until you have enough samples for every class.
-2. Stop the server, then `python train_model.py`. It splits 70/15/15, trains the Conv1D model from the lecture (input 30x63, six softmax outputs), prints test accuracy and writes the `.keras` and INT8 `.tflite` files.
+2. Stop the server, then `python train_model.py`. It splits 70/15/15, trains the Conv1D model from the lecture (input 30x69, six softmax outputs, 16/32/16 filters), prints test accuracy and the confusion matrix, and writes the `.keras` model, the INT8 `.tflite` model and `models/gesture_cam/gesture_model.h` for the Nano.
 3. Run `python app.py` again. Live predictions appear beside the camera view.
 
 The page uses a CDN for MediaPipe, so the first load needs internet.

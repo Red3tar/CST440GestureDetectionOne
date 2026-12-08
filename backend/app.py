@@ -2,7 +2,7 @@
 
 GET  /api/config   -> labels + sequence settings for the front end
 POST /api/sample   -> append one labelled landmark sequence to data/gesture_data.csv
-POST /api/predict  -> classify the latest landmark window
+POST /api/predict  -> classify the latest landmark window; for PENCIL also returns the pen-tip x, y, z
 """
 import csv
 import uuid
@@ -12,8 +12,8 @@ import numpy as np
 from flask import Flask, jsonify, request, send_from_directory
 
 from config import (DATA_CSV, MODEL_KERAS, GESTURES, SEQ_LEN, SAMPLE_FPS,
-                    NUM_LANDMARKS, COORDS, CSV_COLUMNS)
-from preprocess import normalize_sequence
+                    NUM_LANDMARKS, COORDS, CSV_COLUMNS, PEN_EXTEND, PEN_MIN_CONFIDENCE)
+from preprocess import normalize_sequence, pen_tip
 
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 app = Flask(__name__, static_folder=str(FRONTEND), static_url_path="")
@@ -42,7 +42,8 @@ def index():
 
 @app.get("/api/config")
 def config():
-    return jsonify(labels=GESTURES, seq_len=SEQ_LEN, sample_fps=SAMPLE_FPS)
+    return jsonify(labels=GESTURES, seq_len=SEQ_LEN, sample_fps=SAMPLE_FPS,
+                   pen_extend=PEN_EXTEND, pen_min_confidence=PEN_MIN_CONFIDENCE)
 
 
 @app.post("/api/sample")
@@ -75,12 +76,16 @@ def predict():
     if model is None:
         return jsonify(error="No trained model yet. Run train_model.py first."), 503
     try:
-        x = normalize_sequence(valid_frames(request.get_json(force=True)["frames"]))
+        frames = valid_frames(request.get_json(force=True)["frames"])
+        x = normalize_sequence(frames)
     except (KeyError, ValueError) as e:
         return jsonify(error=str(e)), 400
     probs = model.predict(x[None, ...], verbose=0)[0]
     best = int(np.argmax(probs))
-    return jsonify(label=GESTURES[best], confidence=float(probs[best]),
+    pen = None
+    if GESTURES[best] == "PENCIL" and probs[best] >= PEN_MIN_CONFIDENCE:
+        pen = [float(v) for v in pen_tip(frames[-1])]     # newest frame, image coordinates
+    return jsonify(label=GESTURES[best], confidence=float(probs[best]), pen_tip=pen,
                    probabilities={g: float(p) for g, p in zip(GESTURES, probs)})
 
 

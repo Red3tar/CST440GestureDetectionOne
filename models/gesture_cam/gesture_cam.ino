@@ -1,5 +1,5 @@
 // gesture_cam.ino
-// Board: Arduino Nano 33 BLE  |  Camera: ArduCAM OV2640 (SPI)  |  Model: gesture_model_int8 (landmark sequence, 6 classes)
+// Board: Arduino Nano 33 BLE  |  Camera: ArduCAM OV2640 (SPI)  |  Model: gesture_model_int8 (landmark sequence + distance features, 6 classes)
 //
 // Keep gesture_model.h in the same folder as this file.
 // Libraries: ArduCAM (memorysaver.h set to OV2640_MINI_2MP), Chirale_TensorFlowLite.
@@ -9,7 +9,8 @@
 //   Nano -> PC : camera frame (CAM_RES x CAM_RES RGB565) + latest gesture result
 //   PC         : runs MediaPipe Hands, builds a 30-frame landmark window
 //   PC -> Nano : 'L' + 30*21*3 float32 (raw landmarks, little-endian)
-//   Nano       : normalises (same as preprocess.py), runs the int8 model, remembers the result
+//   Nano       : normalises + adds the 6 distance features (same as preprocess.py), runs the int8 model
+//   PC         : when the result is PENCIL, tracks the pen tip (thumb/index pinch) and draws its trail
 // Run gesture_bridge.py on the PC (close the Serial Monitor first).
 
 // ---- TFLite first (before ArduCAM, to avoid macro clashes) ----
@@ -36,9 +37,13 @@ constexpr int kArenaSize = 24 * 1024;   // raise if AllocateTensors() fails
 // Must match config.py
 constexpr int SEQ_LEN = 30;
 constexpr int NUM_LANDMARKS = 21;
-constexpr int NUM_FEATURES = NUM_LANDMARKS * 3;   // 63
+constexpr int NUM_RAW = NUM_LANDMARKS * 3;        // 63 landmark values per frame
 constexpr int WRIST = 0;
 constexpr int MIDDLE_MCP = 9;
+// Distance features appended to every frame (FEATURE_PAIRS in config.py, same order)
+constexpr int NUM_PAIRS = 6;
+const uint8_t FEATURE_PAIRS[NUM_PAIRS][2] = {{4, 8}, {8, 0}, {12, 0}, {16, 0}, {20, 0}, {4, 20}};
+constexpr int NUM_FEATURES = NUM_RAW + NUM_PAIRS; // 69 values per frame fed to the model
 constexpr int NUM_CLASSES = 6;                    // IDLE_OPEN, THUMBS_UP, PENCIL, ASL_U, ASL_Y, ASL_F
 
 const int SRC_W = 320;   // OV2640 QVGA RGB565
@@ -56,7 +61,8 @@ uint16_t colorImg[CAM_RES * CAM_RES];
 uint8_t rowbuf[SRC_W * 2];
 static uint32_t accR[CAM_RES], accG[CAM_RES], accB[CAM_RES], accN[CAM_RES];
 
-static float seq[SEQ_LEN][NUM_FEATURES];          // landmark window from the PC (~7.5 KB)
+static float seq[SEQ_LEN][NUM_RAW];               // landmark window from the PC (~7.5 KB)
+static float feat[SEQ_LEN][NUM_FEATURES];         // normalised window + distance features (~8.3 KB)
 uint8_t lastBest = 255;                           // 255 = no result yet
 uint8_t lastProb[NUM_CLASSES] = {0};
 
@@ -123,7 +129,8 @@ bool captureFrame() {
   return true;
 }
 
-// Same as preprocess.normalize_sequence: wrist -> origin, divide by wrist->middle-knuckle distance.
+// Same as preprocess.normalize_sequence: wrist -> origin, divide by wrist->middle-knuckle distance,
+// then append the FEATURE_PAIRS distances. Writes feat[][].
 static void normalizeSequence() {
   for (int t = 0; t < SEQ_LEN; t++) {
     float* f = seq[t];
@@ -136,7 +143,16 @@ static void normalizeSequence() {
     float dx = f[MIDDLE_MCP * 3], dy = f[MIDDLE_MCP * 3 + 1];
     float scale = sqrtf(dx * dx + dy * dy);
     if (scale < 1e-6f) scale = 1e-6f;
-    for (int i = 0; i < NUM_FEATURES; i++) f[i] /= scale;
+    for (int i = 0; i < NUM_RAW; i++) {
+      f[i] /= scale;
+      feat[t][i] = f[i];
+    }
+    for (int k = 0; k < NUM_PAIRS; k++) {
+      const float* a = &f[FEATURE_PAIRS[k][0] * 3];
+      const float* b = &f[FEATURE_PAIRS[k][1] * 3];
+      float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+      feat[t][NUM_RAW + k] = sqrtf(dx * dx + dy * dy + dz * dz);
+    }
   }
 }
 
@@ -150,14 +166,14 @@ static void receiveAndClassify() {
   // train_model.py does not force int8 inputs, so the model takes float32 (it quantizes internally).
   // An int8-input model is handled too.
   if (input_t->type == kTfLiteFloat32) {
-    memcpy(input_t->data.f, seq, sizeof(seq));
+    memcpy(input_t->data.f, feat, sizeof(feat));
   } else {
     const float inScale = input_t->params.scale;
     const int inZero = input_t->params.zero_point;
     int8_t* in = input_t->data.int8;
     for (int t = 0; t < SEQ_LEN; t++) {
       for (int i = 0; i < NUM_FEATURES; i++) {
-        int q = (int)roundf(seq[t][i] / inScale) + inZero;
+        int q = (int)roundf(feat[t][i] / inScale) + inZero;
         in[t * NUM_FEATURES + i] = (int8_t)constrain(q, -128, 127);
       }
     }
@@ -253,7 +269,7 @@ void loop() {
 
   if (!captureFrame()) { delay(100); return; }
 
-  // Packet: AA 55 AA 55 | best | flags | 6 x prob (0-255) | frame RGB565 (low byte first)
+  // Packet: AA 55 AA 55 | best | flags | NUM_CLASSES x prob (0-255) | frame RGB565 (low byte first)
   const uint8_t hdr[4] = {0xAA, 0x55, 0xAA, 0x55};
   Serial.write(hdr, 4);
   Serial.write(lastBest);
