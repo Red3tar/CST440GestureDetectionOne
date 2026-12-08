@@ -34,9 +34,9 @@ IDLE_OPEN is a sixth class so the model has an answer when no gesture is being m
 When the model predicts PENCIL with at least 60% confidence (`PEN_MIN_CONFIDENCE`), the hand is treated as holding a pen:
 
 - **Pen tip** = midpoint of the thumb tip (landmark 4) and index tip (8), pushed `PEN_EXTEND` (0.5) times the index PIP→tip vector (6→8) further, so it sits where a pen held in that grip would touch the page. Set `PEN_EXTEND = 0` to use the pinch point itself.
-- The browser smooths the point, draws it as a red dot with a red trail (the hand "writes"), and shows its x, y, z as the first row of the coordinate table. **Clear pen trail** wipes the drawing.
+- The browser smooths the point, marks it with a red dot and shows its x, y, z as the first row of the coordinate table.
 - `/api/predict` also returns `pen_tip: [x, y, z]` (or `null`) in image coordinates (0–1).
-- `gesture_bridge.py` draws the same trail for the Nano 33 BLE setup (key `c` clears it).
+- `gesture_bridge.py` shows the same dot and coordinates for the Nano 33 BLE setup.
 
 The formula lives in `preprocess.pen_tip` and is mirrored in `app.js` and `gesture_bridge.py`.
 

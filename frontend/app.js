@@ -28,10 +28,8 @@ let PEN_MIN_CONFIDENCE = 0.6;  // PENCIL confidence needed before the pen tip is
 
 // Pen-tip tracking (PENCIL gesture)
 const PEN_SMOOTH = 0.5;        // 0..1, higher = smoother but laggier pen tip
-const PEN_TRAIL_MAX = 300;     // points kept in the drawn trail
 let penActive = false;         // true while the latest prediction is a confident PENCIL
 let penTip = null;             // smoothed {x, y, z} in tracking-frame coordinates (0-1)
-let penTrail = [];             // [{x, y} | null]; null breaks the line between strokes
 
 const video = document.createElement("video");
 video.playsInline = true;
@@ -100,8 +98,6 @@ function onResults(results) {
   ctx.drawImage(capture, 0, 0, DISPLAY, DISPLAY);
 
   const lm = results.multiHandLandmarks && results.multiHandLandmarks[0];
-  drawTrail();
-
   if (!lm) {
     if (performance.now() - lastSeen > 500) { buffer = []; liftPen(); }
     el("confidence").textContent = "Show your right hand to the camera.";
@@ -172,9 +168,6 @@ function trackPen(lm) {
         y: penTip.y * PEN_SMOOTH + raw.y * (1 - PEN_SMOOTH),
         z: penTip.z * PEN_SMOOTH + raw.z * (1 - PEN_SMOOTH) }
     : raw;
-  penTrail.push({ x: penTip.x, y: penTip.y });
-  if (penTrail.length > PEN_TRAIL_MAX) penTrail.shift();
-
   ctx.fillStyle = "#ff4d6d";
   ctx.beginPath();
   ctx.arc(penTip.x * DISPLAY, penTip.y * DISPLAY, 7, 0, Math.PI * 2);
@@ -182,23 +175,7 @@ function trackPen(lm) {
 }
 
 function liftPen() {
-  if (penTip && penTrail.length && penTrail[penTrail.length - 1] !== null) penTrail.push(null);
   penTip = null;
-}
-
-function drawTrail() {
-  ctx.lineWidth = 3;
-  ctx.lineJoin = ctx.lineCap = "round";
-  ctx.strokeStyle = "#ff4d6d";
-  ctx.beginPath();
-  let pen = false;
-  for (const p of penTrail) {
-    if (!p) { pen = false; continue; }
-    if (pen) ctx.lineTo(p.x * DISPLAY, p.y * DISPLAY);
-    else ctx.moveTo(p.x * DISPLAY, p.y * DISPLAY);
-    pen = true;
-  }
-  ctx.stroke();
 }
 
 /* ------------------------------------------------------------ calls to the back end */
@@ -283,4 +260,3 @@ el("startBtn").addEventListener("click", async () => {
 });
 
 el("recordBtn").addEventListener("click", startRecording);
-el("clearTrailBtn").addEventListener("click", () => { penTrail = []; });
